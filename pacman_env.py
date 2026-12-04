@@ -2,22 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from numbers import Integral
-import random
 from typing import Dict, Iterable, List, Optional, Tuple
 
-try:
-    import numpy as np
-    from gymnasium import Env, spaces
-except ImportError:
-    np = None
-
-    class Env:
-        def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None):
-            return None
-
-    spaces = None
+import numpy as np
+from gymnasium import Env, spaces
+from gymnasium.envs.registration import register, registry
 
 Pos = Tuple[int, int]
 Acao = str
@@ -41,14 +31,10 @@ movimentos: Dict[Acao, Pos] = {
 }
 
 
-@dataclass(frozen=True)
-class Estado:
-    visao: Tuple[Tuple[int, ...], ...]
-    timer_poder: int
-
-
 class PacmanEnv(Env):
-    """MDP compacto de Pac-Man com janela local 5x5."""
+    """MDP compacto de Pac-Man com janela local 3x3."""
+
+    metadata = {"render_modes": ["human", "ansi"], "render_fps": 4}
 
     PAREDE = 0
     VAZIO = 1
@@ -69,50 +55,60 @@ class PacmanEnv(Env):
     MAPA_TESTE = (
         "#######",
         "#P..F.#",
+        "#.#.. #",
+        "#.....#",
         "#.###.#",
-        "#...*.#",
+        "#....*#",
         "#######",
     )
 
-    def __init__(self, observation_size: int = 5, ghost_count: int = 1, seed: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        observation_size: int = 3,
+        ghost_count: int = 1,
+        seed: Optional[int] = None,
+        render_mode: Optional[str] = None,
+    ) -> None:
         if observation_size % 2 == 0 or observation_size < 3:
             raise ValueError("observation_size deve ser um numero impar >= 3")
         if ghost_count < 1:
             raise ValueError("ghost_count deve ser pelo menos 1")
+        if render_mode not in (None, *self.metadata["render_modes"]):
+            raise ValueError(f"modo de renderizacao desconhecido: {render_mode!r}")
         self.tamanho_visao = observation_size
         self.n_fantasmas = ghost_count
-        self.random = random.Random(seed)
+        self.render_mode = render_mode
+        super().reset(seed=seed)
+        self.random = self.np_random
         self.layout = self.MAPA_TESTE
-        self.action_space = spaces.Discrete(5) if spaces else None
-        self.observation_space = (
-            spaces.Dict({
-                "visao_local": spaces.Box(
-                    low=0,
-                    high=self.PACMAN,
-                    shape=(self.tamanho_visao, self.tamanho_visao),
-                    dtype=np.int8,
-                ),
-                "timer_poder": spaces.Discrete(21),
-            })
-            if spaces
-            else None
-        )
+        self.action_space = spaces.Discrete(len(AcoesPacman.TODAS))
+        self.observation_space = spaces.Dict({
+            "visao_local": spaces.Box(
+                low=0,
+                high=self.PACMAN,
+                shape=(self.tamanho_visao, self.tamanho_visao),
+                dtype=np.int8,
+            ),
+            "timer_poder": spaces.Discrete(21),
+        })
         self._inicializar_mapa()
 
     def _inicializar_mapa(self) -> None:
-        self.walls = {pos for pos, valor in self._posicoes_mapa() if valor == "#"}
-        self.pastilhas = {pos for pos, valor in self._posicoes_mapa() if valor == "."}
+        mapa = list(self._posicoes_mapa())
+        self.walls = {pos for pos, valor in mapa if valor == "#"}
+        self.pastilhas = {pos for pos, valor in mapa if valor == "."}
         self.pilulas = {
-            pos for pos, valor in self._posicoes_mapa() if valor in ("o", "*")
+            pos for pos, valor in mapa if valor in ("o", "*")
         }
-        self.pacman = next(pos for pos, valor in self._posicoes_mapa() if valor == "P")
-        self.ghosts = [pos for pos, valor in self._posicoes_mapa() if valor == "F"]
-        celulas_livres = [pos for pos, valor in self._posicoes_mapa() if valor != "#"]
-        candidatas = [
-            pos for pos in celulas_livres if pos != self.pacman and pos not in self.ghosts
-        ]
-        while len(self.ghosts) < self.n_fantasmas:
-            self.ghosts.append(candidatas[len(self.ghosts) % len(candidatas)])
+        self.pacman = next(pos for pos, valor in mapa if valor == "P")
+        self.ghosts = [pos for pos, valor in mapa if valor == "F"]
+        vagas = [pos for pos, valor in mapa if valor == " " and pos != self.pacman]
+        faltam = self.n_fantasmas - len(self.ghosts)
+        if faltam < 0 or faltam > len(vagas):
+            raise ValueError("a quantidade de fantasmas excede as casas vazias do mapa")
+        if faltam:
+            indices = self.random.choice(len(vagas), size=faltam, replace=False)
+            self.ghosts.extend(vagas[int(indice)] for indice in indices)
         self.timer = 0
         self._pilula_coletada = False
         self.terminou = False
@@ -125,8 +121,7 @@ class PacmanEnv(Env):
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict] = None):
         super().reset(seed=seed)
-        if seed is not None:
-            self.random.seed(seed)
+        self.random = self.np_random
         self._inicializar_mapa()
         return self._observar(), {}
 
@@ -143,8 +138,15 @@ class PacmanEnv(Env):
         self.pacman = self._mover(self.pacman, acao_executada)
         recompensa = self.RECOMPENSAS["passo"] + self._coletar_item()
         info: Dict[str, object] = {"acao_executada": acao_executada}
-        self._mover_fantasmas()
         colisao = self._resolver_colisao()
+        if colisao == "fantasma":
+            recompensa += self.RECOMPENSAS["fantasma"]
+            info["fantasma_capturado"] = True
+
+        if colisao != "morte":
+            self._mover_fantasmas()
+            colisao = self._resolver_colisao()
+
         if colisao == "morte":
             recompensa = self.RECOMPENSAS["morte"]
             self.terminou = True
@@ -202,8 +204,9 @@ class PacmanEnv(Env):
             elif self.random.random() < 0.6:
                 novas_posicoes.append(min(possiveis, key=lambda pos: self._distancia(pos, self.pacman)))
             else:
-                novas_posicoes.append(self.random.choice(possiveis))
-            self.ghosts = novas_posicoes
+                indice = int(self.random.integers(len(possiveis)))
+                novas_posicoes.append(possiveis[indice])
+        self.ghosts = novas_posicoes
 
     def _resolver_colisao(self) -> Optional[str]:
         if self.pacman not in self.ghosts:
@@ -244,13 +247,15 @@ class PacmanEnv(Env):
                     valor = self.VAZIO
                 valores.append(valor)
             visao.append(tuple(valores))
-        visao_local = np.asarray(visao, dtype=np.int8) if np is not None else tuple(visao)
+        visao_local = np.asarray(visao, dtype=np.int8)
         return {
             "visao_local": visao_local,
             "timer_poder": self.timer,
         }
 
-    def render(self) -> None:
+    def render(self):
+        if self.render_mode is None:
+            return None
         tela = [list(linha) for linha in self.layout]
         for linha, coluna in self.pastilhas:
             tela[linha][coluna] = "."
@@ -260,9 +265,17 @@ class PacmanEnv(Env):
             tela[linha][coluna] = "F"
         linha, coluna = self.pacman
         tela[linha][coluna] = "P"
-        print("\n".join("".join(texto) for texto in tela))
-        print("=" * 15)
+        imagem = "\n".join("".join(texto) for texto in tela) + "\n" + "=" * 15
+        if self.render_mode == "ansi":
+            return imagem
+        print(imagem)
+        return None
 
-    def estado(self) -> Estado:
-        observacao = self._observar()
-        return Estado(tuple(map(tuple, observacao["visao_local"])), observacao["timer_poder"])
+    def close(self) -> None:
+        return None
+
+
+ID_AMBIENTE = "PacmanPO-v0"
+
+if ID_AMBIENTE not in registry:
+    register(id=ID_AMBIENTE, entry_point="pacman_env:PacmanEnv")
